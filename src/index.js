@@ -1,12 +1,15 @@
 import http from 'node:http';
 import {GoogleGenAI} from '@google/genai';
-import {getVideoDetails, validateYtDlp} from "./lib/yt-dlp.js";
+import {getVideoDetails, updateYtDlp, validateYtDlp} from "./lib/yt-dlp.js";
 import {doErrorResponse, gatherPostedJson, parseRequestBody} from "./lib/request.js";
 import {Mealie} from "./lib/mealie.js";
 import {extractJson} from "./lib/gemini.js";
 
 // Configuration
 const YTDLP_PATH = process.env.YTDLP_PATH || '/app/lib/yt-dlp';
+const YTDLP_CHANNEL = process.env.YTDLP_CHANNEL || 'stable';
+const YTDLP_UPDATE_INTERVAL_HOURS = parseFloat(process.env.YTDLP_UPDATE_INTERVAL_HOURS || '24');
+const YTDLP_UPDATE_RETRY_THROTTLE_MS = 60 * 60 * 1000;
 const LISTEN_PORT = process.env.LISTEN_PORT || 8080;
 const PROTECT_WITH_TOKEN = process.env.PROTECT_WITH_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -37,6 +40,12 @@ Object.keys(process.env).forEach(key => {
 
 // Make sure YT-DLP exists & works
 await validateYtDlp(YTDLP_PATH);
+
+// Extractors break all the time, so update on boot & keep updating while we run
+if (YTDLP_UPDATE_INTERVAL_HOURS > 0) {
+    await updateYtDlp(YTDLP_PATH, YTDLP_CHANNEL);
+    setInterval(() => updateYtDlp(YTDLP_PATH, YTDLP_CHANNEL), YTDLP_UPDATE_INTERVAL_HOURS * 60 * 60 * 1000);
+}
 
 // Start the processing server
 const server = http.createServer(handleRequest);
@@ -104,7 +113,19 @@ async function handleRequest(req, res) {
 
         // Fetch the details via YTDLP
         console.log('=> Fetching YT-DLP video details')
-        const videoInfo = await getVideoDetails(YTDLP_PATH, requestData.url);
+        let videoInfo;
+        try {
+            videoInfo = await getVideoDetails(YTDLP_PATH, requestData.url);
+        } catch (ytdlpError) {
+            // Probably a broken extractor, see if a newer yt-dlp fixes it before giving up
+            console.log('=> YT-DLP failed, checking for an update')
+            if (!await updateYtDlp(YTDLP_PATH, YTDLP_CHANNEL, YTDLP_UPDATE_RETRY_THROTTLE_MS)) {
+                throw ytdlpError;
+            }
+
+            console.log('=> Retrying with the updated yt-dlp')
+            videoInfo = await getVideoDetails(YTDLP_PATH, requestData.url);
+        }
         console.log('=> Success! Video title:', videoInfo.title);
 
         // Prompt gemini to fetch that data

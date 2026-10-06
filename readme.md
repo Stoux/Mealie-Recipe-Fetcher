@@ -5,6 +5,7 @@ Simple *micro* service that consumes a TikTok/Instagram(/Any YT-DLP supported li
 - Consumes URL by exposing HTTP server on :8080/
 - Checks if there isn't a recipe already with that original URL
 - Uses YT-DLP to extract thumbnail & description from the URL
+- Keeps YT-DLP itself up to date: on boot, every 24h, and on-demand when an extraction fails
 - Prompts a Gemini model to create a (best effort) Recipe@Schema.org JSON
 - Post that JSON to Mealie to create a new recipe for (+ attach original URL to it)
 
@@ -17,6 +18,12 @@ Simple *micro* service that consumes a TikTok/Instagram(/Any YT-DLP supported li
 2.B: Manual (requires Node 22 & NPM): `npm ci && node --env-file .env src/index.js`
 
 See `.env.example` for configuration options.
+
+## Keeping YT-DLP current
+
+The binary baked into the image goes stale fast, so the service runs `yt-dlp --update-to $YTDLP_CHANNEL` on boot, every `YTDLP_UPDATE_INTERVAL_HOURS` (24 by default) and once more when an extraction fails (throttled to 1x per hour). A failing update is only logged, it never stops the service.
+
+Updates live in the container layer, so recreating the container starts over from whatever the image contains (and then updates again on boot). Bind mount `/app/lib/yt-dlp` (see `docker-compose.example.yml`) if you'd rather keep the updated binary around, it's replaced in place, just make sure the host file is writable by UID 1000.
 
 ## TODOs
 
