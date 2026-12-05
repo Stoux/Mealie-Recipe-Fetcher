@@ -11,7 +11,7 @@
   "license": "MIT",
   "description": "",
   "dependencies": {
-    "@google/genai": "^0.8.0",
+    "@google/genai": "^3.7.0",
     "axios": "^1.8.4"
   }
 }

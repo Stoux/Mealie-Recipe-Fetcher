@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export function validateYtDlp(ytldpPath) {
     return new Promise(resolve => {
@@ -62,6 +65,43 @@ export function updateYtDlp(ytldpPath, channel = 'stable', minIntervalMs = 0) {
             resolve(!/is up to date/i.test(output));
         });
     })
+}
+
+/**
+ * The audio track as a small mono mp3 (speech is all we need), or null when there is none or
+ * it can't be had. Never throws: a recipe from the caption alone beats no recipe.
+ *
+ * @returns {Promise<{data: string, mimeType: string}|null>} base64 data
+ */
+export async function getAudio(ytldpPath, url) {
+    const dir = await mkdtemp(join(tmpdir(), 'fetcher-'));
+    try {
+        await new Promise((resolve, reject) => {
+            execFile(ytldpPath, [
+                url,
+                '--no-playlist', '--quiet', '--no-warnings',
+                '-f', 'ba/b',
+                '--max-filesize', '100M',
+                '-x', '--audio-format', 'mp3', '--audio-quality', '9',
+                '--postprocessor-args', 'ExtractAudio:-ac 1 -ar 16000',
+                '-o', join(dir, 'audio.%(ext)s'),
+            ], { timeout: 90 * 1000 }, (error, stdout, stderr) => {
+                if (error) {
+                    reject(new Error((stderr || error.message).trim()));
+                    return;
+                }
+                resolve();
+            });
+        });
+
+        const data = await readFile(join(dir, 'audio.mp3'));
+        return { data: data.toString('base64'), mimeType: 'audio/mpeg' };
+    } catch (error) {
+        console.log(`=> No audio: ${error.message.split('\n')[0]}`);
+        return null;
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 }
 
 export function getVideoDetails(ytldpPath, url) {

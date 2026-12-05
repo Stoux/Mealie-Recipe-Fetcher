@@ -1,9 +1,11 @@
 import http from 'node:http';
 import {GoogleGenAI} from '@google/genai';
-import {getVideoDetails, updateYtDlp, validateYtDlp} from "./lib/yt-dlp.js";
+import {getAudio, getVideoDetails, updateYtDlp, validateYtDlp} from "./lib/yt-dlp.js";
 import {doErrorResponse, gatherPostedJson, parseRequestBody} from "./lib/request.js";
 import {Mealie} from "./lib/mealie.js";
-import {extractJson, generateWithRetry} from "./lib/gemini.js";
+import {generateWithRetry, parseRecipeJson} from "./lib/gemini.js";
+import {buildPrompt, RECIPE_SCHEMA, SYSTEM_INSTRUCTION} from "./lib/prompt.js";
+import {NOTE_TITLES, Organizers, summarize, toMealie} from "./lib/recipe.js";
 
 // Configuration
 const YTDLP_PATH = process.env.YTDLP_PATH || '/app/lib/yt-dlp';
@@ -15,10 +17,17 @@ const PROTECT_WITH_TOKEN = process.env.PROTECT_WITH_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || '').split(',').map(model => model.trim()).filter(Boolean);
-const GEMINI_RETRY_DELAYS_MS = (process.env.GEMINI_RETRY_DELAYS || '3,10,20').split(',').map(seconds => parseFloat(seconds) * 1000).filter(ms => ms > 0);
+const GEMINI_THINKING_LEVEL = process.env.GEMINI_THINKING_LEVEL || 'LOW';
+const AUDIO_MAX_SECONDS = parseFloat(process.env.AUDIO_MAX_SECONDS || '1200');
 const MEALIE_HOST = process.env.MEALIE_HOST;
 const MEALIE_PUBLIC_HOST = process.env.MEALIE_PUBLIC_HOST || MEALIE_HOST;
 const MEALIE_TOKEN = process.env.MEALIE_TOKEN;
+const CALLBACK_URL = process.env.CALLBACK_URL;
+
+// A caller that waits can't wait long; a queued import can sit out a longer Gemini hiccup
+const delays = (value) => value.split(',').map(seconds => parseFloat(seconds) * 1000).filter(ms => ms > 0);
+const GEMINI_RETRY_DELAYS_MS = delays(process.env.GEMINI_RETRY_DELAYS || '3,10,20');
+const GEMINI_ASYNC_RETRY_DELAYS_MS = delays(process.env.GEMINI_ASYNC_RETRY_DELAYS || '5,15,45,90,180');
 
 if (!YTDLP_PATH || !LISTEN_PORT || !GEMINI_API_KEY || !GEMINI_MODEL ||!MEALIE_HOST ||!MEALIE_TOKEN) {
     console.error(`Missing configuration env`);
@@ -48,6 +57,10 @@ if (YTDLP_UPDATE_INTERVAL_HOURS > 0) {
     await updateYtDlp(YTDLP_PATH, YTDLP_CHANNEL);
     setInterval(() => updateYtDlp(YTDLP_PATH, YTDLP_CHANNEL), YTDLP_UPDATE_INTERVAL_HOURS * 60 * 60 * 1000);
 }
+
+// Async imports run one at a time: no point in hitting an overloaded Gemini in parallel
+let queue = Promise.resolve();
+let queued = 0;
 
 // Start the processing server
 const server = http.createServer(handleRequest);
@@ -100,17 +113,110 @@ async function handleRequest(req, res) {
         return;
     }
 
-    // Start our action
-    console.log(`=> Request received for user ${requestData.user}:`, requestData.url);
+    // Answer right away and report back on the callback once done
+    if (requestData.async === true) {
+        if (!CALLBACK_URL) {
+            doErrorResponse(res, 400, { error: 'Async needs CALLBACK_URL to be configured' });
+            return;
+        }
+
+        queued++;
+        console.log(`=> Queued (${queued} waiting): ${requestData.url ?? requestData.updateSlug}`);
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Queued', position: queued }));
+
+        queue = queue.then(async () => {
+            const outcome = await processRequest(requestData, mealie, GEMINI_ASYNC_RETRY_DELAYS_MS);
+            queued--;
+            await callback(requestData, outcome);
+        });
+        return;
+    }
+
+    const outcome = await processRequest(requestData, mealie, GEMINI_RETRY_DELAYS_MS);
+    if (outcome.status >= 400) {
+        doErrorResponse(res, outcome.status, outcome.body);
+        return;
+    }
+    res.writeHead(outcome.status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(outcome.body));
+}
+
+/**
+ * Tells the caller (a Home Assistant webhook) how a queued import went. The request's `context`
+ * comes back untouched, so the caller can tie it to its own push.
+ */
+async function callback(requestData, outcome) {
+    const payload = {
+        ok: outcome.status < 400,
+        status: outcome.status === 409 ? 'exists' : (outcome.status < 400 ? (requestData.updateSlug ? 'updated' : 'imported') : 'failed'),
+        url: requestData.url,
+        user: requestData.user,
+        context: requestData.context ?? null,
+        ...(outcome.status < 400 || outcome.status === 409 ? outcome.body : { error: errorText(outcome.body) }),
+    };
+
+    for (const attempt of [1, 2, 3]) {
+        try {
+            const response = await fetch(CALLBACK_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(15 * 1000),
+            });
+            if (response.ok) {
+                console.log(`=> Callback sent (${payload.status})`);
+                return;
+            }
+            console.log(`=> Callback answered ${response.status}`);
+        } catch (error) {
+            console.log(`=> Callback failed: ${error.message}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, attempt * 10 * 1000));
+    }
+}
+
+function errorText(body) {
+    if (typeof body === 'string') {
+        return body;
+    }
+    if (body?.error) {
+        return typeof body.error === 'string' ? body.error : JSON.stringify(body.error);
+    }
+
+    return JSON.stringify(body).slice(0, 300);
+}
+
+/**
+ * The actual import: details and audio via yt-dlp, Gemini, then the recipe in Mealie.
+ *
+ * @returns {Promise<{status: number, body: object|string}>}
+ */
+async function processRequest(requestData, mealie, retryDelaysMs) {
+    const dryRun = requestData.dryRun === true;
+    const updateSlug = typeof requestData.updateSlug === 'string' && requestData.updateSlug ? requestData.updateSlug : null;
+    console.log(`=> Request received for user ${requestData.user}${dryRun ? ' (dry run)' : ''}${updateSlug ? ` (update ${updateSlug})` : ''}:`, requestData.url);
 
     let aiResponse = undefined;
 
     try {
-        // Check if Mealie already has that recipe
-        console.log('=> Checking Mealie for duplicate recipe')
-        if (await mealie.recipeAlreadyExists(requestData.url)) {
-            doErrorResponse(res, 409, 'Already exists in Mealie');
-            return;
+        // A re-run without a URL takes the one the recipe was imported from
+        if (updateSlug && !requestData.url) {
+            requestData.url = (await mealie.getRecipe(updateSlug)).orgURL;
+            if (!requestData.url) {
+                return { status: 422, body: { error: `Recipe ${updateSlug} has no original URL to fetch again` } };
+            }
+            console.log(`=> Original URL of ${updateSlug}: ${requestData.url}`);
+        }
+
+        // Check if Mealie already has that recipe; a re-run of an existing one obviously does
+        if (!dryRun && !updateSlug) {
+            console.log('=> Checking Mealie for duplicate recipe')
+            const existingSlug = await mealie.findRecipeByUrl(requestData.url);
+            if (existingSlug) {
+                console.log(`=> Already exists: ${existingSlug}`);
+                return { status: 409, body: { message: 'Already exists in Mealie', recipeUrl: recipeUrl(existingSlug) } };
+            }
         }
 
         // Fetch the details via YTDLP
@@ -130,46 +236,82 @@ async function handleRequest(req, res) {
         }
         console.log('=> Success! Video title:', videoInfo.title);
 
+        // Spoken recipes are common, so the audio goes along (speech only, no video)
+        let audio = null;
+        if (!videoInfo.duration || videoInfo.duration <= AUDIO_MAX_SECONDS) {
+            console.log('=> Fetching audio');
+            audio = await getAudio(YTDLP_PATH, requestData.url);
+        }
+
+        const organizers = new Organizers(mealie, dryRun);
+        await organizers.load();
+
         // Prompt gemini to fetch that data
-        console.log('=> Prompting Gemini to create a JSON')
-        aiResponse = await generateWithRetry(ai, [GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS], `
-I've lost the formatting for the following text (after ----). Convert it into a structured Schema.org Recipe JSON. 
+        console.log(`=> Prompting Gemini ${GEMINI_MODEL} (${audio ? 'caption + audio' : 'caption only'})`)
+        const parts = [{text: buildPrompt(videoInfo, organizers.tagNames, Boolean(audio))}];
+        if (audio) {
+            parts.push({inlineData: audio});
+        }
+        aiResponse = await generateWithRetry(ai, [GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS], {
+            contents: [{role: 'user', parts}],
+            config: {
+                systemInstruction: SYSTEM_INSTRUCTION,
+                responseMimeType: 'application/json',
+                responseJsonSchema: RECIPE_SCHEMA,
+                thinkingConfig: {thinkingLevel: GEMINI_THINKING_LEVEL},
+            },
+        }, retryDelaysMs)
+        const usage = aiResponse.usageMetadata ?? {};
+        console.log(`=> Gemini ${aiResponse.modelVersion ?? GEMINI_MODEL}: ${usage.promptTokenCount ?? '?'} in, ${usage.candidatesTokenCount ?? '?'} out, ${usage.thoughtsTokenCount ?? 0} thinking`);
+        const result = parseRecipeJson(aiResponse.text);
+        const fields = await toMealie(result, organizers, videoInfo);
+        const summary = summarize(result);
 
-- Rules:
-1. If the ingredients are not in Dutch, output them twice: first the original (do not modify the text at all) & then translated into dutch & metric system. If the ingredients are already in dutch, only output the originals.
-2. Convert any data points (so not in text fields), like CookingTime, to metric. 
-3. Put the full original text, excluding ingredients & steps, in the description.
-4. Optionally modify the title to not include any clickbait / call to actions. It should describe the meal as best as possible. Emoji's are allowed.
-5. Make sure to always have recipeIngredient and recipeInstructions fields, fallback to dummy data like "to do".
-6. Make sure it's valid schema.org Recipe format.
+        if (dryRun) {
+            console.log('=> Dry run, nothing written');
+            return { status: 200, body: { dryRun: true, name: result.name, summary, created: organizers.created, usage, gemini: result, fields } };
+        }
 
-- Additional data:
-Thumbnail: ${videoInfo.thumbnail}
-Author: "${videoInfo.channel}"
+        let slug;
+        let name = result.name;
+        if (updateSlug) {
+            // Keep the name (a new name means a new slug, and links break), the image, and
+            // the tags and notes someone added by hand
+            console.log(`=> Updating existing recipe ${updateSlug}`);
+            const existing = await mealie.getRecipe(updateSlug);
+            const ours = Object.values(NOTE_TITLES);
+            await mealie.updateRecipe(updateSlug, {
+                ...fields,
+                tags: [...existing.tags, ...fields.tags.filter(tag => !existing.tags.some(old => old.id === tag.id))],
+                notes: [...fields.notes, ...(existing.notes ?? []).filter(note => !ours.includes(note.title))],
+                settings: {...existing.settings, showNutrition: Boolean(fields.nutrition)},
+            });
+            slug = updateSlug;
+            name = existing.name;
+        } else {
+            console.log('=> Creating new recipe');
+            slug = await mealie.createRecipe(result.name);
+            await mealie.updateRecipe(slug, {
+                ...fields,
+                orgURL: requestData.url,
+                settings: {public: false, showNutrition: Boolean(fields.nutrition), showAssets: false, landscapeView: false, disableComments: false, locked: false},
+            });
+            if (videoInfo.thumbnail) {
+                await mealie.scrapeImage(slug, videoInfo.thumbnail).catch(error => console.log(`=> Image failed: ${error.message}`));
+            }
+        }
 
-----
-${videoInfo.description}
-`, GEMINI_RETRY_DELAYS_MS)
-        const recipeJson = extractJson(aiResponse.text);
-
-        // Create the new recipe with Mealie
-        console.log('=> Creating new recipe from JSON')
-        const newRecipeSlug = await mealie.importRecipe(recipeJson);
-        const newRecipeUrl = `${MEALIE_PUBLIC_HOST}/g/home/r/${newRecipeSlug}`;
-
-        // Patch the correct URL in
-        console.log(`=> New recipe created: ${newRecipeUrl} | Patching original URL into recipe`)
-        await mealie.updateRecipe(newRecipeSlug, {
-            orgURL: requestData.url
-        });
-
-        // Send success response back to the original client
-        console.log('=> Recipe imported!!');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-            message: 'Recipe imported',
-            url: newRecipeUrl,
-        }));
+        console.log(`=> Recipe ${updateSlug ? 'updated' : 'imported'}: ${recipeUrl(slug)}`);
+        return {
+            status: 200,
+            body: {
+                message: updateSlug ? 'Recipe updated' : 'Recipe imported',
+                url: recipeUrl(slug),
+                recipeUrl: recipeUrl(slug),
+                name,
+                summary,
+            },
+        };
     } catch (error) {
         if (aiResponse && aiResponse.text) {
             console.log('-- AI Response --')
@@ -178,7 +320,15 @@ ${videoInfo.description}
         }
         if (error.response) {
             error = { status: error.status, data: error.response.data }
+        } else if (error instanceof Error) {
+            error = { error: error.message };
         }
-        doErrorResponse(res, 500, error);
+        console.error('=> Import failed:', error);
+
+        return { status: 500, body: error };
     }
+}
+
+function recipeUrl(slug) {
+    return `${MEALIE_PUBLIC_HOST}/g/home/r/${slug}`;
 }

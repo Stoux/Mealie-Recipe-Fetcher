@@ -12,8 +12,8 @@ export function gatherPostedJson(req) {
 export function parseRequestBody(res, body) {
     try {
         let requestData = JSON.parse(body);
-        if (!requestData.url) {
-            throw new Error('Missing "url" or "user" in JSON body');
+        if (!requestData.url && !requestData.updateSlug) {
+            throw new Error('Missing "url" (or "updateSlug") in JSON body');
         }
 
         if (!requestData.user) {

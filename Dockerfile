@@ -4,8 +4,8 @@ FROM node:22.14-alpine
 RUN mkdir -p /app/run  \
     && mkdir /app/lib
 
-# Add YT-DLP for the lazy ones
-RUN apk add --update --no-cache python3 && ln -sf python3 /usr/bin/python
+# Add YT-DLP for the lazy ones, ffmpeg to pull the audio out of a video
+RUN apk add --update --no-cache python3 ffmpeg && ln -sf python3 /usr/bin/python
 ADD https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp /app/lib/
 RUN chmod +x /app/lib/yt-dlp
 

@@ -3,11 +3,15 @@
 const RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
 
 /**
- * The SDK only puts the HTTP status in the message: "got status: 503 Service Unavailable".
+ * The SDK's ApiError carries the HTTP status, older errors only had it in the message:
+ * "got status: 503 Service Unavailable".
  *
  * @returns {number|undefined}
  */
 export function errorStatus(error) {
+    if (Number.isInteger(error?.status)) {
+        return error.status;
+    }
     const match = /got status: (\d{3})/.exec(error?.message ?? '');
 
     return match ? parseInt(match[1], 10) : undefined;
@@ -23,11 +27,11 @@ export function isRetryable(error) {
  *
  * @param {import('@google/genai').GoogleGenAI} ai
  * @param {string[]} models Primary model first, then the fallbacks
- * @param {string} contents
+ * @param {{contents: any, config?: object}} request Everything but the model
  * @param {number[]} delaysMs Waits between the attempts on the primary model
  * @param {(ms: number) => Promise<void>} sleep
  */
-export async function generateWithRetry(ai, models, contents, delaysMs, sleep = defaultSleep) {
+export async function generateWithRetry(ai, models, request, delaysMs, sleep = defaultSleep) {
     let lastError;
 
     for (const [index, model] of models.entries()) {
@@ -35,7 +39,7 @@ export async function generateWithRetry(ai, models, contents, delaysMs, sleep = 
 
         for (let attempt = 0; attempt <= waits.length; attempt++) {
             try {
-                return await ai.models.generateContent({model, contents});
+                return await ai.models.generateContent({...request, model});
             } catch (error) {
                 if (!isRetryable(error)) {
                     throw error;
@@ -59,14 +63,18 @@ function defaultSleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-export function extractJson(text) {
-    // Attempt to parse JSON from it
-    const match = /```json([\s\S]+)```/im.exec(text);
-    if (!match.length) {
+/**
+ * Structured output should be bare JSON, but tolerate a ```json fence around it.
+ */
+export function parseRecipeJson(text) {
+    const fenced = /```(?:json)?([\s\S]+?)```/im.exec(text ?? '');
+    let json;
+    try {
+        json = JSON.parse(fenced ? fenced[1] : text);
+    } catch {
         throw new Error('AI response not valid JSON');
     }
 
-    const json = JSON.parse(match[1]);
     if (!json || !json.name) {
         throw new Error(`AI request failed: invalid JSON response`);
     }
