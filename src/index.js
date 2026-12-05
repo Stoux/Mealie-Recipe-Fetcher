@@ -3,7 +3,7 @@ import {GoogleGenAI} from '@google/genai';
 import {getVideoDetails, updateYtDlp, validateYtDlp} from "./lib/yt-dlp.js";
 import {doErrorResponse, gatherPostedJson, parseRequestBody} from "./lib/request.js";
 import {Mealie} from "./lib/mealie.js";
-import {extractJson} from "./lib/gemini.js";
+import {extractJson, generateWithRetry} from "./lib/gemini.js";
 
 // Configuration
 const YTDLP_PATH = process.env.YTDLP_PATH || '/app/lib/yt-dlp';
@@ -14,6 +14,8 @@ const LISTEN_PORT = process.env.LISTEN_PORT || 8080;
 const PROTECT_WITH_TOKEN = process.env.PROTECT_WITH_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || '').split(',').map(model => model.trim()).filter(Boolean);
+const GEMINI_RETRY_DELAYS_MS = (process.env.GEMINI_RETRY_DELAYS || '3,10,20').split(',').map(seconds => parseFloat(seconds) * 1000).filter(ms => ms > 0);
 const MEALIE_HOST = process.env.MEALIE_HOST;
 const MEALIE_PUBLIC_HOST = process.env.MEALIE_PUBLIC_HOST || MEALIE_HOST;
 const MEALIE_TOKEN = process.env.MEALIE_TOKEN;
@@ -99,7 +101,7 @@ async function handleRequest(req, res) {
     }
 
     // Start our action
-    console.log('=> Request received:', requestData.url);
+    console.log(`=> Request received for user ${requestData.user}:`, requestData.url);
 
     let aiResponse = undefined;
 
@@ -130,9 +132,7 @@ async function handleRequest(req, res) {
 
         // Prompt gemini to fetch that data
         console.log('=> Prompting Gemini to create a JSON')
-        aiResponse = await ai.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: `
+        aiResponse = await generateWithRetry(ai, [GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS], `
 I've lost the formatting for the following text (after ----). Convert it into a structured Schema.org Recipe JSON. 
 
 - Rules:
@@ -149,8 +149,7 @@ Author: "${videoInfo.channel}"
 
 ----
 ${videoInfo.description}
-`,
-        })
+`, GEMINI_RETRY_DELAYS_MS)
         const recipeJson = extractJson(aiResponse.text);
 
         // Create the new recipe with Mealie

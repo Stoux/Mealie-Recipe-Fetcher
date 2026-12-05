@@ -6,7 +6,7 @@ Simple *micro* service that consumes a TikTok/Instagram(/Any YT-DLP supported li
 - Checks if there isn't a recipe already with that original URL
 - Uses YT-DLP to extract thumbnail & description from the URL
 - Keeps YT-DLP itself up to date: on boot, every 24h, and on-demand when an extraction fails
-- Prompts a Gemini model to create a (best effort) Recipe@Schema.org JSON
+- Prompts a Gemini model to create a (best effort) Recipe@Schema.org JSON, retrying with a backoff while Gemini is overloaded (429/5xx) and optionally falling back to other models
 - Post that JSON to Mealie to create a new recipe for (+ attach original URL to it)
 
 ## Installation
