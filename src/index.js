@@ -272,6 +272,13 @@ async function processRequest(requestData, mealie, retryDelaysMs) {
             return { status: 200, body: { dryRun: true, name: result.name, summary, created: organizers.created, usage, gemini: result, fields } };
         }
 
+        // A re-run that finds no recipe must not wipe one that is there (made by hand, or by an
+        // older prompt that filled in a recipe from the dish name)
+        if (updateSlug && !result.hasRecipe) {
+            console.log(`=> No recipe in the post, leaving ${updateSlug} as it is`);
+            return { status: 422, body: { error: 'Geen recept gevonden in de post, bestaand recept niet aangepast', recipeUrl: recipeUrl(updateSlug) } };
+        }
+
         let slug;
         let name = result.name;
         if (updateSlug) {
